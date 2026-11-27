@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kubernetes 索引作业 · 切片交付演练</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="titles">
+      <h1>Kubernetes 索引作业 · 切片交付演练</h1>
+      <p class="subtitle">切片从 0 连续编号；模拟 Pod 交件与退出，核对成果清单和名额占用。</p>
+    </div>
+    <div class="slot-meter" id="slot-meter" aria-live="polite">
+      <div class="slot-title">名额占用 <strong id="slot-text">0 / 2</strong></div>
+      <div class="slot-dots" id="slot-dots"></div>
+      <p class="slot-note">正在退出的 Pod 也占一个名额</p>
+    </div>
+  </header>
+
+  <section class="controls" aria-labelledby="controls-heading">
+    <h2 id="controls-heading" class="sr-only">控制区</h2>
+    <form id="total-form" class="control-form" autocomplete="off">
+      <label for="total-input">切片总数</label>
+      <input id="total-input" name="total" type="number" min="0" max="100" step="1" value="6" inputmode="numeric">
+      <button type="submit" class="btn primary">调整范围</button>
+      <span class="hint">缩减会撤下越界成果并让越界 Pod 退出；扩回后切片需重跑。</span>
+    </form>
+    <div class="control-actions">
+      <button type="button" class="btn ghost" id="reset-btn">重置演练</button>
+    </div>
+  </section>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <section class="stats" id="stats" aria-label="概览"></section>
+
+  <main class="layout">
+    <section class="panel span-2" aria-labelledby="tiles-heading">
+      <div class="panel-head">
+        <h2 id="tiles-heading">切片范围</h2>
+        <span class="panel-note" id="scope-note"></span>
+      </div>
+      <div class="tile-grid" id="tile-grid"></div>
+      <div class="out-scope" id="out-scope" hidden>
+        <h3>越界切片（已撤出当前范围，成果撤下，Pod 退出中或已退出）</h3>
+        <div class="tile-grid compact" id="out-scope-grid"></div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="pods-heading">
+      <div class="panel-head">
+        <h2 id="pods-heading">Pod 交件 / 退出</h2>
+        <span class="panel-note">按创建时间倒序</span>
+      </div>
+      <div class="pod-list" id="pod-list"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="artifacts-heading">
+      <div class="panel-head">
+        <h2 id="artifacts-heading">成果清单</h2>
+        <span class="panel-note" id="artifact-count"></span>
+      </div>
+      <ul class="artifact-list" id="artifact-list"></ul>
+      <div class="revoked-block">
+        <h3>撤下记录</h3>
+        <ul class="revoked-list" id="revoked-list"></ul>
+      </div>
+    </section>
+
+    <section class="panel span-2" aria-labelledby="events-heading">
+      <div class="panel-head">
+        <h2 id="events-heading">事件日志</h2>
+        <span class="panel-note">最新在前</span>
+      </div>
+      <ol class="event-list" id="event-list"></ol>
+    </section>
+  </main>
+
+  <footer class="footnote">
+    <p>规则：最多同时占两个名额；交件不会释放名额，Pod 退出后才释放；同号补派必须等旧 Pod 退出；旧 Pod 迟到的成果一律不入清单。</p>
+  </footer>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
