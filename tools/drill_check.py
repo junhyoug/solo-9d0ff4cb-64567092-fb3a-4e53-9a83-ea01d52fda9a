@@ -1,4 +1,4 @@
-"""End-to-end drill: shrink while rendering, expand again, then a late old pod.
+"""End-to-end drill: shrink while rendering, expand again, late old pod, failures.
 
 Run against a live server::
 
@@ -153,8 +153,132 @@ def main() -> int:
     check("old pod can never deliver", status in (404, 409) and body["ok"] is False, body)
     check("still exactly four artifacts", len(body["state"]["artifacts"]) == 4, body["state"]["artifacts"] if status == 200 else "")
 
+    failure_drill()
+
     print(f"\n{'FAILED' if failures else 'ALL CHECKS PASSED'} ({failures} failure(s))")
     return 1 if failures else 0
+
+
+def fail(pod_id: str) -> tuple[int, dict]:
+    return call("POST", f"/api/pods/{pod_id}/fail", {})
+
+
+def failure_drill() -> None:
+    print("\n[10] reset to 6, deliver tile 0, fail tile 1 once")
+    status, body = call("POST", "/api/reset", {"total": 6})
+    snap = body["state"]
+    check("reset ok", status == 200, body)
+    status, body = deliver(pod_by_index(snap, 0)["id"])
+    snap = body["state"]
+    check("tile 0 delivered", status == 200 and body["ok"], body)
+
+    pod1 = pod_by_index(snap, 1)
+    status, body = fail(pod1["id"])
+    snap = body["state"]
+    check("failure accepted", status == 200 and body["ok"], body)
+    check("failure counted once", snap["tiles"][1]["failures"] == 1, snap["tiles"][1])
+    check("failed pod terminating", pod_by_index(snap, 1)["state"] == "terminating", snap["pods"])
+    check("failed pod still holds slot", snap["stats"]["occupied"] == 2, snap["stats"])
+    check("ordinary exit not counted as failure", snap["tiles"][0]["failures"] == 0, snap["tiles"][0])
+
+    status, body = fail(pod1["id"])
+    check("same pod re-report rejected", status == 409 and body["ok"] is False, body)
+    check("still one failure", body["state"]["tiles"][1]["failures"] == 1, body["state"]["tiles"][1])
+
+    call("POST", f"/api/pods/{pod1['id']}/finish-exit", {})
+    status, body = call("GET", "/api/state")
+    snap = body
+    replacement = pod_by_index(snap, 1)
+    check("tile 1 retried after exit", replacement is not None and replacement["attempt"] == 2, snap["pods"])
+
+    print("\n[11] second failure stops only tile 1, other tiles keep dispatching")
+    status, body = fail(replacement["id"])
+    snap = body["state"]
+    check("second failure stops the tile", body["ok"] and snap["tiles"][1]["stopped"], body)
+    check("batch still running", snap["batch"]["state"] == "running", snap["batch"])
+    check("stopped tile listed", snap["stats"]["stopped_tiles"] == 1, snap["stats"])
+    call("POST", f"/api/pods/{replacement['id']}/finish-exit", {})
+    status, body = call("GET", "/api/state")
+    snap = body
+    check("tile 1 never dispatched again", pod_by_index(snap, 1) is None, snap["pods"])
+    check("tile 2 dispatched instead", pod_by_index(snap, 2) is not None, snap["pods"])
+    check("tile 1 task shows stopped", snap["tiles"][1]["state"] == "stopped", snap["tiles"][1])
+
+    print("\n[12] two stopped tiles stop the whole batch")
+    pod2 = pod_by_index(snap, 2)
+    fail(pod2["id"])
+    call("POST", f"/api/pods/{pod2['id']}/finish-exit", {})
+    status, body = call("GET", "/api/state")
+    snap = body
+    pod2b = pod_by_index(snap, 2)
+    status, body = fail(pod2b["id"])
+    snap = body["state"]
+    check("batch winding down", snap["batch"]["state"] == "winding_down", snap["batch"])
+    check("both triggering tiles listed", snap["batch"]["stop_indices"] == [1, 2], snap["batch"])
+    check("other running pods terminating", all(p["state"] != "running" for p in snap["pods"]), snap["pods"])
+    check("delivered artifact preserved", [a["index"] for a in snap["artifacts"]] == [0], snap["artifacts"])
+    check("tile 0 still completed", snap["tiles"][0]["completed"] is True, snap["tiles"][0])
+
+    print("\n[13] only finish-exit and reset remain while winding down")
+    pod0 = pod_by_index(snap, 0, states=("terminating",))
+    status, body = deliver(pod0["id"])
+    check("deliver blocked", status == 409, body)
+    status, body = call("POST", f"/api/pods/{pod0['id']}/exit", {})
+    check("request exit blocked", status == 409, body)
+    status, body = call("POST", "/api/total", {"total": 6})
+    check("total change blocked", status == 409, body)
+    status, body = fail(pod0["id"])
+    check("more failures blocked", status == 409, body)
+    status, body = call("POST", f"/api/reset", {"total": 6})
+    check("reset still works", status == 200, body)
+    check("reset clears batch state", body["state"]["batch"]["state"] == "running", body["state"]["batch"])
+
+    print("\n[14] rebuild the stopped batch and wind it all the way down")
+    call("POST", "/api/reset", {"total": 6})
+    status, body = call("GET", "/api/state")
+    snap = body
+    deliver(pod_by_index(snap, 0)["id"])
+    # stop tile 1
+    for _ in range(2):
+        status, body = call("GET", "/api/state")
+        pod = pod_by_index(body, 1)
+        fail(pod["id"])
+        call("POST", f"/api/pods/{pod['id']}/finish-exit", {})
+    status, body = call("GET", "/api/state")
+    snap = body
+    check("tile 1 stopped again", snap["tiles"][1]["stopped"], snap["tiles"][1])
+    # stop tile 2 -> batch stop
+    pod2 = pod_by_index(snap, 2)
+    fail(pod2["id"])
+    call("POST", f"/api/pods/{pod2['id']}/finish-exit", {})
+    status, body = call("GET", "/api/state")
+    pod2b = pod_by_index(body, 2)
+    status, body = fail(pod2b["id"])
+    check("batch winding down again", body["state"]["batch"]["state"] == "winding_down", body["state"]["batch"])
+
+    guard = 0
+    while True:
+        status, body = call("GET", "/api/state")
+        snap = body
+        if snap["batch"]["state"] != "winding_down" or guard > 10:
+            break
+        terminating = [p for p in snap["pods"] if p["state"] == "terminating"]
+        if not terminating:
+            break
+        call("POST", f"/api/pods/{terminating[0]['id']}/finish-exit", {})
+        guard += 1
+    check("batch failed after last pod exited", snap["batch"]["state"] == "failed", snap["batch"])
+    check("failure label shown", "失败" in snap["batch"]["state_label"], snap["batch"])
+    check("artifacts kept after failure", [a["index"] for a in snap["artifacts"]] == [0], snap["artifacts"])
+    check("no slots occupied", snap["stats"]["occupied"] == 0, snap["stats"])
+    check("triggering tiles remembered", snap["batch"]["stop_indices"] == [1, 2], snap["batch"])
+    status, body = call("POST", "/api/total", {"total": 4})
+    check("scope change still blocked after failure", status == 409, body)
+    status, body = call("GET", "/api/state")
+    check("results still readable after failure", status == 200 and len(body["artifacts"]) == 1, body["artifacts"])
+    status, body = call("POST", "/api/reset", {"total": 4})
+    check("reset from failed state", status == 200 and body["state"]["batch"]["state"] == "running", body)
+
 
 
 if __name__ == "__main__":

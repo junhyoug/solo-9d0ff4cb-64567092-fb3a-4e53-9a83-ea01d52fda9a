@@ -113,6 +113,11 @@ def request_exit(pod_id: str):
     return _respond(simulator.request_exit(pod_id))
 
 
+@app.post("/api/pods/<path:pod_id>/fail")
+def report_failure(pod_id: str):
+    return _respond(simulator.report_failure(pod_id))
+
+
 @app.post("/api/pods/<path:pod_id>/finish-exit")
 def finish_exit(pod_id: str):
     return _respond(simulator.finish_exit(pod_id))

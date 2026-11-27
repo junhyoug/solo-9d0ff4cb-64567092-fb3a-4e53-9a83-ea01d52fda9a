@@ -34,6 +34,14 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
+  <section class="batch-banner" id="batch-banner" role="status" aria-live="polite" hidden>
+    <div class="batch-title">
+      <span class="batch-state" id="batch-state"></span>
+      <span class="batch-detail" id="batch-detail"></span>
+    </div>
+    <p class="batch-note" id="batch-note"></p>
+  </section>
+
   <section class="stats" id="stats" aria-label="概览"></section>
 
   <main class="layout">
@@ -55,6 +63,15 @@
         <span class="panel-note">按创建时间倒序</span>
       </div>
       <div class="pod-list" id="pod-list"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="failure-heading" id="failure-panel">
+      <div class="panel-head">
+        <h2 id="failure-heading">失败停派</h2>
+        <span class="panel-note" id="failure-note"></span>
+      </div>
+      <ul class="failure-list" id="failure-list"></ul>
+      <p class="failure-rule" id="failure-rule"></p>
     </section>
 
     <section class="panel" aria-labelledby="artifacts-heading">
@@ -80,6 +97,7 @@
 
   <footer class="footnote">
     <p>规则：最多同时占两个名额；交件不会释放名额，Pod 退出后才释放；同号补派必须等旧 Pod 退出；旧 Pod 迟到的成果一律不入清单。</p>
+    <p>渲染失败立即计入该片当前轮并让 Pod 退出；同一 Pod 重报不重复计数，普通退出不算失败；同片本轮两次失败停派该片，范围内两片停派则整批停派、只剩完成退出与重置。</p>
   </footer>
 
   <script src="{{ url_for('static', filename='app.js') }}"></script>

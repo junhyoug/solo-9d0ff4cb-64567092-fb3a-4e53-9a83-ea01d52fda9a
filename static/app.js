@@ -18,6 +18,13 @@
     eventList: document.getElementById("event-list"),
     slotText: document.getElementById("slot-text"),
     slotDots: document.getElementById("slot-dots"),
+    batchBanner: document.getElementById("batch-banner"),
+    batchState: document.getElementById("batch-state"),
+    batchDetail: document.getElementById("batch-detail"),
+    batchNote: document.getElementById("batch-note"),
+    failureList: document.getElementById("failure-list"),
+    failureNote: document.getElementById("failure-note"),
+    failureRule: document.getElementById("failure-rule"),
   };
 
   let state = null;
@@ -88,8 +95,11 @@
   }
 
   function setControlsEnabled(enabled) {
-    if (els.totalInput) els.totalInput.disabled = !enabled;
-    els.totalForm.querySelector("button").disabled = !enabled;
+    const locked = !!(state && state.batch && state.batch.state !== "running");
+    const canEdit = enabled && !locked;
+    if (els.totalInput) els.totalInput.disabled = !canEdit;
+    els.totalForm.querySelector("button").disabled = !canEdit;
+    // 重置始终可用：整批停派后写操作只保留完成退出和重置。
     els.resetBtn.disabled = !enabled;
   }
 
@@ -100,16 +110,20 @@
     const pod = tile.pod_id
       ? `<div class="meta">${esc(tile.pod_id)} · ${esc(tile.pod_state_label)}</div>`
       : "";
+    const failures = tile.failures
+      ? `<div class="meta failure">失败 ${tile.failures} 次${tile.stopped ? " · 停派" : ""}</div>`
+      : "";
     return `
       <div class="tile ${compact ? "compact" : ""} state-${esc(tile.state)}">
         <div class="idx">#${tile.index}</div>
         <div class="meta">第 ${tile.epoch} 轮 · 尝试 ${tile.attempts}</div>
         <span class="badge ${esc(tile.state)}">${esc(tile.state_label)}</span>
-        ${pod}${artifact}
+        ${pod}${failures}${artifact}
       </div>`;
   }
 
   function renderStats(s) {
+    const stopped = s.stats.stopped_tiles || 0;
     const items = [
       ["名额占用", `${s.stats.occupied} / ${s.max_slots}`, s.stats.occupied >= s.max_slots ? "warn" : ""],
       ["空余名额", s.stats.free, s.stats.free > 0 ? "ok" : ""],
@@ -119,10 +133,56 @@
       ["运行中 Pod", s.stats.running_pods, ""],
       ["退出中 Pod", s.stats.terminating_pods, s.stats.terminating_pods ? "warn" : ""],
       ["撤下成果", s.stats.revoked, s.stats.revoked ? "warn" : ""],
+      ["失败次数", s.stats.failures, s.stats.failures ? "danger" : ""],
+      ["停派切片", stopped, stopped ? "danger" : ""],
     ];
     els.stats.innerHTML = items.map(([k, v, cls]) => `
       <div class="stat"><div class="k">${esc(k)}</div><div class="v ${cls}">${esc(v)}</div></div>
     `).join("");
+  }
+
+  function renderBatch(s) {
+    const batch = s.batch;
+    if (!batch) return;
+    const winding = batch.state === "winding_down";
+    const failed = batch.state === "failed";
+    els.batchBanner.hidden = !winding && !failed;
+    els.batchBanner.className = `batch-banner ${batch.state}`;
+    if (els.batchBanner.hidden) return;
+    els.batchState.textContent = batch.state_label;
+    els.batchDetail.textContent = batch.stop_indices.length
+      ? `触发整批停派的切片：#${batch.stop_indices.join("、#")}`
+      : "";
+    els.batchNote.textContent = failed
+      ? "整批已停派并完成收尾，结果仍可查看；写操作只剩「重置演练」。"
+      : "整批已停止派发：其余运行中的 Pod 转为退出中，最后一个 Pod 退出后转为失败；已交件成果保留。";
+  }
+
+  function renderFailures(s) {
+    const batch = s.batch;
+    if (!batch) return;
+    const stop = new Set(batch.stop_indices);
+    els.failureNote.textContent = `${batch.failures} 次失败 · 单片上限 ${batch.max_failures_per_tile} 次 · 两片停派即整批`;
+    els.failureRule.textContent = batch.stop_indices.length
+      ? `整批停派触发切片：#${batch.stop_indices.join("、#")}`
+      : "同一片本轮到 2 次失败即停派；范围内两片停派即整批停派。";
+    const tiles = batch.stopped_tiles || [];
+    els.failureList.innerHTML = tiles.length
+      ? tiles.map((t) => {
+          const flags = [];
+          if (t.stopped) flags.push(`<span class="badge stopped">已停派</span>`);
+          if (stop.has(t.index)) flags.push(`<span class="badge danger">触发整批停派</span>`);
+          if (t.in_scope === false) flags.push(`<span class="badge out_of_scope">越界</span>`);
+          if (t.completed) flags.push(`<span class="badge completed">已交件</span>`);
+          return `
+            <li>
+              <span class="idx">#${t.index}</span>
+              <span class="count">失败 ${t.failures} 次</span>
+              <span class="meta">第 ${t.epoch} 轮</span>
+              ${flags.join("")}
+            </li>`;
+        }).join("")
+      : `<li class="empty">暂无失败。运行中的 Pod 报渲染失败会记在这里。</li>`;
   }
 
   function renderSlots(s) {
@@ -154,17 +214,31 @@
     }
   }
 
-  function podActions(pod) {
+  function podActions(pod, batchState) {
     if (pod.state === "exited") {
       return `<span class="badge exited">已退出 · 已释放名额</span>`;
+    }
+    if (batchState !== "running") {
+      if (pod.state === "terminating") {
+        return `<button class="btn small" data-act="finish-exit" data-id="${esc(pod.id)}">完成退出</button>
+          <span class="meta">整批已停派，只保留完成退出</span>`;
+      }
+      return `<span class="badge warning">整批已停派，只剩完成退出与重置</span>`;
     }
     const deliver = pod.state === "running"
       ? `<button class="btn small primary" data-act="deliver" data-id="${esc(pod.id)}">交件</button>`
       : `<button class="btn small" disabled title="退出中的 Pod 交件不入清单">交件</button>`;
+    const canFail = pod.state === "running" && !pod.delivery_name
+      && pod.epoch === pod.tile_epoch && pod.tile_in_scope;
+    const fail = canFail
+      ? `<button class="btn small danger" data-act="fail" data-id="${esc(pod.id)}">报渲染失败</button>`
+      : pod.state === "running"
+        ? `<button class="btn small" disabled title="只有仍在运行、尚未交件的 Pod 才能报渲染失败">报渲染失败</button>`
+        : `<button class="btn small" disabled title="已在退出中，失败不再重复计数">报渲染失败</button>`;
     const exit = pod.state === "running"
       ? `<button class="btn small" data-act="exit" data-id="${esc(pod.id)}">请求退出</button>`
       : `<button class="btn small" data-act="finish-exit" data-id="${esc(pod.id)}">完成退出</button>`;
-    return `${deliver}${exit}`;
+    return `${deliver}${fail}${exit}`;
   }
 
   function renderPods(s) {
@@ -172,17 +246,20 @@
       els.podList.innerHTML = `<div class="empty">还没有 Pod。调整切片总数会自动派发。</div>`;
       return;
     }
+    const batchState = s.batch ? s.batch.state : "running";
     els.podList.innerHTML = s.pods.map((pod) => {
       const flags = [];
       if (pod.holds_slot) flags.push(pod.state === "terminating" ? "占名额（退出中）" : "占名额");
       else flags.push("不占名额");
       if (pod.stale) flags.push("旧轮次 Pod");
       if (!pod.tile_in_scope) flags.push("越界切片");
+      if (pod.failed) flags.push("已报渲染失败");
+      if (pod.exit_reason_label) flags.push(`退出原因：${pod.exit_reason_label}`);
       const delivery = pod.delivery_name
         ? ` · 已交件 <span class="name">${esc(pod.delivery_name)}</span>`
         : "";
       return `
-        <div class="pod ${pod.stale ? "stale" : ""}">
+        <div class="pod ${pod.stale ? "stale" : ""} ${pod.failed ? "failed" : ""}">
           <div class="row1">
             <span class="id">${esc(pod.id)}</span>
             <span class="badge ${esc(pod.state)}">${esc(pod.state_label)}</span>
@@ -193,7 +270,7 @@
             ${pod.exit_requested_at ? ` · 退出请求 ${shortTime(pod.exit_requested_at)}` : ""}
             ${pod.exited_at ? ` · 已退出 ${shortTime(pod.exited_at)}` : ""}
           </div>
-          <div class="actions">${podActions(pod)}</div>
+          <div class="actions">${podActions(pod, batchState)}</div>
         </div>`;
     }).join("");
   }
@@ -231,6 +308,8 @@
     if (!state) return;
     renderSlots(state);
     renderStats(state);
+    renderBatch(state);
+    renderFailures(state);
     renderTiles(state);
     renderPods(state);
     renderArtifacts(state);
@@ -239,6 +318,7 @@
       els.totalInput.value = String(state.total);
     }
     els.totalInput.max = String(state.max_total);
+    setControlsEnabled(!busy);
   }
 
   els.totalForm.addEventListener("submit", (event) => {
@@ -267,8 +347,17 @@
     if (!btn) return;
     const id = btn.dataset.id;
     const act = btn.dataset.act;
+    const labels = {
+      deliver: "交件",
+      fail: "报渲染失败",
+      exit: "请求退出",
+      "finish-exit": "完成退出",
+    };
+    if (act === "fail" && !window.confirm(`确认把 ${id} 的渲染失败计入该片当前轮？Pod 会立即开始退出。`)) {
+      return;
+    }
     const path = `/api/pods/${encodeURIComponent(id)}/${act}`;
-    run(() => api(path, { method: "POST", body: {} }), "操作完成。");
+    run(() => api(path, { method: "POST", body: {} }), `${labels[act] || "操作"}完成。`);
   });
 
   refresh();

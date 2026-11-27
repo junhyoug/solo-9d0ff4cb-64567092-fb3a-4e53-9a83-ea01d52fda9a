@@ -87,7 +87,21 @@ body {
 .btn.primary:hover { background: #7bbcff; }
 .btn.ghost { background: transparent; }
 .btn.small { padding: 5px 10px; font-size: 12px; }
+.btn.danger { background: #3a1c24; border-color: #6a2a38; color: var(--danger); }
+.btn.danger:hover { background: #4a222d; }
 .btn[disabled] { opacity: .4; cursor: not-allowed; }
+
+.batch-banner {
+  margin: 0 28px 14px; padding: 12px 16px; border-radius: var(--radius);
+  border: 1px solid var(--danger); border-left-width: 5px;
+  background: #2b1a22;
+}
+.batch-banner.winding_down { border-color: var(--warn); background: #2b2416; }
+.batch-title { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+.batch-state { font-weight: 700; color: var(--danger); }
+.batch-banner.winding_down .batch-state { color: var(--warn); }
+.batch-detail { color: var(--text); font-size: 13px; }
+.batch-note { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
 
 .toast {
   margin: 0 28px 12px; padding: 11px 14px; border-radius: 10px;
@@ -110,6 +124,7 @@ body {
 .stat .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .stat .v.warn { color: var(--warn); }
 .stat .v.ok { color: var(--ok); }
+.stat .v.danger { color: var(--danger); }
 
 .layout {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -139,6 +154,8 @@ body {
 .tile.state-completed { border-color: var(--ok); background: #163325; }
 .tile.state-waiting_pod_exit { border-color: var(--warn); }
 .tile.state-out_of_scope { opacity: .6; border-style: dashed; }
+.tile.state-stopped { border-color: var(--danger); background: #2b1a22; }
+.tile .meta.failure { color: var(--danger); }
 .tile.compact { width: 104px; padding: 6px 8px; }
 
 .badge {
@@ -150,6 +167,19 @@ body {
 .badge.waiting_pod_exit, .badge.terminating { background: #3a2e15; color: var(--warn); }
 .badge.out_of_scope, .badge.exited { background: #2b2b33; color: #a6a6b3; }
 .badge.pending { background: #293348; color: var(--muted); }
+.badge.stopped, .badge.danger { background: #401c26; color: var(--danger); }
+.badge.warning { background: #3a2e15; color: var(--warn); }
+
+.failure-list { list-style: none; margin: 0; padding: 0; }
+.failure-list li {
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  padding: 6px 0; border-bottom: 1px solid #26324d; font-size: 12px;
+}
+.failure-list .idx { font-weight: 600; font-variant-numeric: tabular-nums; }
+.failure-list .count { color: var(--danger); }
+.failure-list .meta { color: var(--muted); font-size: 11px; }
+.failure-rule { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+.pod.failed { border-color: var(--danger); }
 
 .out-scope { margin-top: 14px; border-top: 1px dashed var(--line); padding-top: 10px; }
 .out-scope h3, .revoked-block h3 { margin: 0 0 8px; font-size: 12px; color: var(--warn); font-weight: 600; }
@@ -195,4 +225,5 @@ body {
   .span-2 { grid-column: span 1; }
   .topbar, .controls, .stats, .layout, .footnote { padding-left: 16px; padding-right: 16px; }
   .toast { margin-left: 16px; margin-right: 16px; }
+  .batch-banner { margin-left: 16px; margin-right: 16px; }
 }

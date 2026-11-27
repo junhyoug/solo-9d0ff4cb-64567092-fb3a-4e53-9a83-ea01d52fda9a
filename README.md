@@ -33,11 +33,16 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | --- | --- | --- |
 | 改切片总数 | 顶部「切片总数」+「调整范围」 | 缩小：范围外任务变越界、成果撤下、Pod 开始退出；扩大：范围恢复，重新排队 |
 | 交件 | Pod 卡片上的「交件」 | 成果进入成果清单；Pod 仍占名额 |
-| 请求退出 | Pod 卡片上的「请求退出」 | Pod 进入「退出中」，**仍然占名额** |
+| 报渲染失败 | 运行中、尚未交件 Pod 的「报渲染失败」 | 立即计入该片当前轮并让 Pod 退出（仍占名额）；同 Pod 重报不重复计数 |
+| 请求退出 | Pod 卡片上的「请求退出」 | Pod 进入「退出中」，**仍然占名额**；普通退出不计失败 |
 | 完成退出 | 退出中 Pod 的「完成退出」 | 释放名额，立刻按空位补派 |
 | 重置演练 | 「重置演练」 | 清空成果、Pod 和日志，按输入总数重开 |
 
 顶部名额条实时显示 `占用 / 2`：蓝色是运行中的 Pod，橙色是退出中的 Pod。
+
+「失败停派」面板列出每个出现过失败的切片的失败次数、轮次与是否停派；
+触发整批停派的切片会额外标出。整批停派时页面顶部会出现红色横幅，
+写明触发切片，并把「调整范围」禁用。
 
 ## 规则（实现约定）
 
@@ -57,6 +62,17 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 - **旧 Pod 迟到的成果一律不入清单**：交件时校验 `pod.epoch == tile.epoch` 且在范围内、
   Pod 不在退出中、切片没有已完成成果。任一不满足返回 409，清单不变。
 - Pod 退出后不会再交件（返回 409）。
+- **渲染失败**：
+  - 只有「运行中、尚未交件、当前轮、在范围内」的 Pod 能报失败，其余返回 409。
+  - 报错立刻计入该片当前轮（`failures + 1`），Pod 同一时刻进入「退出中」，
+    完成退出前仍占名额；普通退出（请求退出 / 越界退出）不计失败。
+  - 同一个 Pod 的失败只记一次，重报返回 409 且不计数。
+  - 同一片本轮到 `2` 次失败就停派该片，其他切片继续派发。
+  - 缩出再扩回的切片从零重新计数（`epoch + 1`、`failures = 0`、清除已计数 Pod）。
+  - 当前范围内有 `2` 片因失败停派时，整批立即停止派发：其余运行中的 Pod 转为退出中，
+    已交件成果保留；整批只保留「完成退出」和「重置演练」两种写操作。
+  - 整批停派后，最后一个 Pod 完成退出那一刻才从「收尾中」转为「失败」；
+    此后结果仍可查看，写操作只剩重置。
 - 尺寸限制：总数 0-100，成果名截断到 80 字符。
 
 ## API
@@ -70,6 +86,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | POST | `/api/reset` | `{"total": 6}`，可省略 |
 | POST | `/api/total` | `{"total": 3}` |
 | POST | `/api/pods/<id>/deliver` | `{"name": "可选文件名"}` |
+| POST | `/api/pods/<id>/fail` | 报渲染失败（计入当前轮并请求退出） |
 | POST | `/api/pods/<id>/exit` | 请求退出 |
 | POST | `/api/pods/<id>/finish-exit` | 完成退出 |
 | GET | `/healthz` | 容器健康检查 |
@@ -91,9 +108,9 @@ Dockerfile, docker-compose.yml
 
 ```bash
 .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q                 # 26 passed
+.venv/bin/python -m pytest -q                 # 41 passed
 
-# 对运行中的服务跑完整演练：缩小 -> 扩回 -> 旧 Pod 迟到
+# 对运行中的服务跑完整演练：缩小 -> 扩回 -> 旧 Pod 迟到 -> 失败停派 -> 整批收尾
 .venv/bin/python tools/drill_check.py http://127.0.0.1:5000
 ```
 
@@ -104,6 +121,8 @@ Dockerfile, docker-compose.yml
 - 页面没有安装真正的 Kubernetes 集群，也没有产生真实 Pod；这是按需求做的本地演练。
   「退出中 / 已退出」是操作员手动推进的两步，没有接真实的 grace period。
 - 没有做自动轮询，其他浏览器标签页的改动要手动刷新才看得到。
-- 名额上限 2、切片上限 100 是 `simulator.py` 里的常量，页面不可配置。
+- 名额上限 2、切片上限 100、单片失败上限 2、整批停派阈值 2 是 `simulator.py`
+  里的常量，页面不可配置。
 - 本次环境没有 Docker，`docker compose up --build` 未能实际执行；已用同一份
   `gunicorn` 启动命令、相同环境变量和 `/healthz` 检查在本机验证。
+- 整批停派后，「失败」是终态：只能重置演练，不能从失败批次里原地续跑。

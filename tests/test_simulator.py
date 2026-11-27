@@ -22,6 +22,12 @@ def pod_for(state: Simulator, index: int, only_live: bool = True):
     return matches[0]
 
 
+def latest_pod(state: Simulator, index: int):
+    matches = [p for p in state.pods if p.index == index]
+    assert matches, index
+    return matches[-1]
+
+
 def test_initial_dispatch_fills_two_lowest_tiles():
     sim = Simulator(total=6)
     assert [p.index for p in live(sim)] == [0, 1]
@@ -313,3 +319,248 @@ def test_slot_invariant_never_exceeded_under_concurrent_churn():
     assert snapshot["stats"]["occupied"] <= MAX_SLOTS
     indices = [a["index"] for a in snapshot["artifacts"]]
     assert len(indices) == len(set(indices)), "no tile may appear twice in the artifact list"
+
+
+
+# --------------------------------------------------------------- failure rules
+
+
+def test_failure_counts_at_once_and_slot_held_until_exit():
+    sim = Simulator(total=4)
+    pod0 = pod_for(sim, 0)
+    result = sim.report_failure(pod0.id)
+    assert result.ok is True
+    assert tile(sim, 0).failures == 1
+    assert pod0.state == "terminating", "failed pod starts exiting at once"
+    assert len(live(sim)) == MAX_SLOTS, "terminating pod still holds its slot"
+    assert pod0.exit_reason == "failure"
+    assert sim.snapshot()["stats"]["occupied"] == 2
+
+    sim.finish_exit(pod0.id)
+    replacement = pod_for(sim, 0)
+    assert replacement.epoch == 1 and replacement.attempt == 2, "same round re-dispatch"
+
+
+def test_failed_pod_cannot_deliver_and_ordinary_exit_is_not_failure():
+    sim = Simulator(total=4)
+    pod0 = pod_for(sim, 0)
+    sim.report_failure(pod0.id)
+    late = sim.deliver(pod0.id)
+    assert late.ok is False and "退出" in late.message
+    assert sim.artifacts == []
+
+    pod1 = pod_for(sim, 1)
+    sim.request_exit(pod1.id)
+    sim.finish_exit(pod1.id)
+    assert tile(sim, 0).failures == 1 and tile(sim, 1).failures == 0
+    assert sim.snapshot()["stats"]["failures"] == 1
+
+
+def test_same_pod_reporting_again_does_not_double_count():
+    sim = Simulator(total=4)
+    pod0 = pod_for(sim, 0)
+    assert sim.report_failure(pod0.id).ok is True
+    again = sim.report_failure(pod0.id)
+    assert again.ok is False and "不重复计数" in again.message
+    assert tile(sim, 0).failures == 1
+    assert sim.snapshot()["stats"]["failures"] == 1
+
+
+def test_failure_rejected_for_delivered_or_terminating_pod():
+    sim = Simulator(total=4)
+    pod0 = pod_for(sim, 0)
+    sim.deliver(pod0.id)
+    assert sim.report_failure(pod0.id).ok is False
+    assert tile(sim, 0).failures == 0
+
+    pod1 = pod_for(sim, 1)
+    sim.request_exit(pod1.id)
+    assert sim.report_failure(pod1.id).ok is False
+    assert tile(sim, 1).failures == 0
+
+
+def test_two_failures_stop_one_tile_others_keep_dispatching():
+    sim = Simulator(total=6)
+    pod1 = pod_for(sim, 1)
+    sim.report_failure(pod1.id)          # tile 1, failure 1
+    sim.finish_exit(pod1.id)             # tile 1 attempt 2 dispatched
+    second = pod_for(sim, 1)
+    assert second.attempt == 2
+
+    result = sim.report_failure(second.id)   # tile 1, failure 2 -> stopped
+    assert result.ok is True and "停止派发" in result.message
+    assert tile(sim, 1).stopped is True
+    assert sim.batch_state == "running", "one stopped tile does not stop the batch"
+
+    sim.finish_exit(second.id)
+    # tile 1 is stopped, so the lowest waiting tile (2) is dispatched instead
+    assert pod_for(sim, 2) is not None
+    assert latest_pod(sim, 1).state == "exited"
+    snap = sim.snapshot()
+    assert snap["tiles"][1]["state"] == "stopped"
+    assert snap["stats"]["stopped_tiles"] == 1
+    assert snap["stats"]["failed_tiles"] == 1
+
+
+def test_reopened_tile_starts_failure_count_from_zero():
+    sim = Simulator(total=4)
+    pod0 = pod_for(sim, 0)
+    sim.report_failure(pod0.id)
+    sim.finish_exit(pod0.id)
+    sim.report_failure(pod_for(sim, 0).id)   # tile 0 stopped with 2 failures
+    assert tile(sim, 0).stopped
+
+    sim.set_total(0)
+    sim.set_total(4)                          # tile 0 re-opened at epoch 2
+    assert tile(sim, 0).epoch == 2
+    assert tile(sim, 0).failures == 0
+    assert tile(sim, 0).stopped is False
+    assert tile(sim, 0).failed_pod_ids == set()
+
+
+def test_two_stopped_tiles_stop_batch_and_preserve_delivered_artifacts():
+    sim = Simulator(total=8)
+    pod0 = pod_for(sim, 0)
+    sim.deliver(pod0.id)                      # this artifact must survive
+
+    # stop tile 1 after two failures
+    sim.report_failure(pod_for(sim, 1).id)
+    sim.finish_exit(latest_pod(sim, 1).id)
+    sim.report_failure(pod_for(sim, 1).id)
+    assert tile(sim, 1).stopped
+    sim.finish_exit(latest_pod(sim, 1).id)
+
+    # make tile 2 fail once, then free its slot so tile 3 runs
+    sim.report_failure(pod_for(sim, 2).id)
+    sim.finish_exit(latest_pod(sim, 2).id)
+    assert pod_for(sim, 2) is not None        # tile 2 retried
+    assert tile(sim, 2).failures == 1
+
+    # second failure on tile 2 -> two stopped tiles -> batch stop
+    result = sim.report_failure(pod_for(sim, 2).id)
+    assert result.ok is True and "整批停止派发" in result.message
+    assert tile(sim, 2).stopped
+    assert sim.batch_state == "winding_down"
+    assert sim.batch_stop_indices == [1, 2]
+    assert all(p.state in ("terminating", "exited") for p in sim.pods)
+    assert [a["index"] for a in sim.artifacts] == [0], "delivered artifact kept"
+    assert sim.snapshot()["batch"]["state"] == "winding_down"
+
+    # after batch stop only finish-exit and reset are allowed
+    running = [p for p in sim.pods if p.state == "terminating"]
+    assert sim.request_exit(running[0].id).ok is False
+    assert sim.deliver(pod0.id).ok is False
+    assert sim.set_total(3).ok is False
+    assert sim.report_failure(running[0].id).ok is False
+
+    # the batch only turns failed after the last pod has exited
+    for pod in running[:-1]:
+        sim.finish_exit(pod.id)
+    assert sim.batch_state == "winding_down", "still winding down while one pod lives"
+    last = sim.finish_exit(running[-1].id)
+    assert last.ok is True and "整批从收尾转为失败" in last.message
+    assert sim.batch_state == "failed"
+    snap = sim.snapshot()
+    assert snap["batch"]["state"] == "failed"
+    assert snap["batch"]["state_label"].startswith("失败")
+    assert [a["index"] for a in snap["artifacts"]] == [0]
+    assert snap["stats"]["occupied"] == 0
+
+    # results stay visible and reset still works
+    assert snap["total"] == 8
+    sim.reset(2)
+    assert sim.batch_state == "running"
+    assert sim.snapshot()["stats"]["accepted"] == 0
+
+
+def test_batch_stop_counts_only_tiles_still_in_scope():
+    sim = Simulator(total=6)
+    # stop tile 1 with two failures
+    sim.report_failure(pod_for(sim, 1).id)
+    sim.finish_exit(latest_pod(sim, 1).id)
+    sim.report_failure(pod_for(sim, 1).id)
+    sim.finish_exit(latest_pod(sim, 1).id)
+    assert tile(sim, 1).stopped
+
+    sim.set_total(1)  # tile 1 leaves the scope, tile 0 stays
+    assert tile(sim, 1).stopped and not tile(sim, 1).in_scope
+
+    # tile 0 fails twice: only one *in-scope* stopped tile, so the batch goes on
+    sim.report_failure(pod_for(sim, 0).id)
+    sim.finish_exit(latest_pod(sim, 0).id)
+    sim.report_failure(pod_for(sim, 0).id)
+    assert tile(sim, 0).stopped
+    assert sim.batch_state == "running", "out-of-scope stopped tiles do not count"
+    assert sim.snapshot()["stats"]["stopped_tiles"] == 1
+
+
+def test_two_failures_from_two_pods_on_same_tile_stop_it():
+    sim = Simulator(total=4)
+    sim.report_failure(pod_for(sim, 0).id)
+    sim.finish_exit(latest_pod(sim, 0).id)
+    assert tile(sim, 0).failures == 1 and not tile(sim, 0).stopped
+    sim.report_failure(pod_for(sim, 0).id)  # a different pod, same round
+    assert tile(sim, 0).failures == 2 and tile(sim, 0).stopped
+
+
+def test_failure_state_is_per_round_after_expand():
+    sim = Simulator(total=4)
+    sim.report_failure(pod_for(sim, 0).id)
+    sim.finish_exit(latest_pod(sim, 0).id)
+    sim.report_failure(pod_for(sim, 0).id)   # tile 0 stopped in epoch 1
+    sim.set_total(0)
+    sim.finish_exit(latest_pod(sim, 0).id)    # old failed pod must exit first
+    sim.set_total(4)                          # back at epoch 2
+    assert tile(sim, 0).epoch == 2 and tile(sim, 0).failures == 0
+    current = pod_for(sim, 0)
+    assert current.epoch == 2, "a fresh pod runs the new round"
+    sim.report_failure(current.id)
+    assert tile(sim, 0).failures == 1, "new round counts from scratch"
+    assert sim.batch_state == "running"
+
+
+def test_failure_is_rejected_while_winding_down_or_failed():
+    sim = Simulator(total=4)
+    # stop tile 0 and tile 1 -> batch stop
+    for index in (0, 1):
+        for _ in range(2):
+            sim.report_failure(pod_for(sim, index).id)
+            sim.finish_exit(latest_pod(sim, index).id)
+    assert sim.batch_state == "winding_down"
+    pod = [p for p in sim.pods if p.state == "terminating"][0]
+    assert sim.report_failure(pod.id).ok is False
+    assert sim.snapshot()["stats"]["failures"] == 4
+
+
+def test_slot_invariant_with_failures_under_concurrency():
+    import random
+    import threading
+
+    sim = Simulator(total=10)
+
+    def churn(seed):
+        rng = random.Random(seed)
+        for _ in range(120):
+            live = [p for p in sim.pods if p.state in ("running", "terminating")]
+            if live:
+                pod = rng.choice(live)
+                if pod.state == "terminating":
+                    sim.finish_exit(pod.id)
+                elif rng.random() < 0.5:
+                    sim.report_failure(pod.id)
+                else:
+                    sim.request_exit(pod.id)
+            assert len([p for p in sim.pods if p.state in ("running", "terminating")]) <= MAX_SLOTS
+            if sim.batch_state != "running":
+                break
+
+    threads = [threading.Thread(target=churn, args=(n,)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    snap = sim.snapshot()
+    assert snap["stats"]["occupied"] <= MAX_SLOTS
+    for view in snap["tiles"]:
+        assert view["failures"] <= 2 or view["stopped"]
